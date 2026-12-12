@@ -69,6 +69,11 @@ _PROXY_HEADERS = (
     "x-real-ip",
     "true-client-ip",
     "cdn-loop",
+    "x-nginx-proxy",
+    "x-original-forwarded-for",
+    "fly-client-ip",
+    "fastly-client-ip",
+    "x-envoy-external-address",
 )
 _PROXY_HEADER_SET = frozenset(_PROXY_HEADERS)
 _PROXY_HEADER_PREFIXES = ("x-forwarded-", "cf-", "tailscale-")

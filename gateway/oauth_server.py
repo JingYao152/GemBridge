@@ -27,6 +27,7 @@ import functools
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import math
 import os
@@ -43,6 +44,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from . import config as cfg
 from .oauth_i18n import (
     HTML_LANG_ATTR,
     OAUTH_LANG_LABELS,
@@ -1826,6 +1828,23 @@ def _no_store_json(
     return JSONResponse(payload, status_code=status_code, headers=h)
 
 
+def _is_loopback_host_header(host_val: str) -> bool:
+    raw = (host_val or "").strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("["):
+        end = raw.find("]")
+        host_only = raw[1:end] if end != -1 else raw
+    else:
+        host_only = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+    if host_only in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(host_only).is_loopback
+    except ValueError:
+        return False
+
+
 def _resolve_public_base_url(
     request: Request,
     *,
@@ -1833,15 +1852,33 @@ def _resolve_public_base_url(
     bind_port: int,
     trusted_proxy_hops: int,
 ) -> str:
+    # 1. Explicit configured public origin always wins over reverse-proxy headers
+    #    so misconfigured/minimal local or remote proxies cannot override OAuth issuer/resource.
+    raw_cfg_url = str(public_url or "").strip().rstrip("/")
+    if raw_cfg_url:
+        try:
+            norm_cfg = cfg.normalize_public_url(raw_cfg_url)
+            if norm_cfg:
+                return norm_cfg
+        except ValueError:
+            if raw_cfg_url.startswith(("https://", "http://")) and "YOUR-HOST" not in raw_cfg_url and "YOUR-TAILNET" not in raw_cfg_url:
+                return raw_cfg_url
+
+    # 2. Only when no explicit public_url is configured, accept non-loopback forwarded headers
+    #    from a trusted loopback reverse proxy.
     peer = request.client.host if request.client else ""
     if trusted_proxy_hops > 0 and peer in ("127.0.0.1", "::1"):
         xf_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
         xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        if xf_proto in ("https", "http") and xf_host and _SAFE_HOST_RE.match(xf_host):
+        if (
+            xf_proto in ("https", "http")
+            and xf_host
+            and _SAFE_HOST_RE.match(xf_host)
+            and not _is_loopback_host_header(xf_host)
+        ):
             return f"{xf_proto}://{xf_host}"
-    cfg_url = str(public_url or "").strip().rstrip("/")
-    if cfg_url.startswith(("https://", "http://")) and "YOUR-HOST" not in cfg_url:
-        return cfg_url
+
+    # 3. Direct request fallback.
     host = (request.headers.get("host") or f"127.0.0.1:{bind_port}").strip()
     if not _SAFE_HOST_RE.match(host):
         host = f"127.0.0.1:{bind_port}"
