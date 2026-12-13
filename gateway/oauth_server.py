@@ -555,6 +555,8 @@ class OAuthStore:
             gcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_grants)").fetchall()}
             if "max_profile" not in gcols:
                 conn.execute("ALTER TABLE oauth_grants ADD COLUMN max_profile TEXT NOT NULL DEFAULT 'inherit'")
+            if "redirect_host" not in gcols:
+                conn.execute("ALTER TABLE oauth_grants ADD COLUMN redirect_host TEXT NOT NULL DEFAULT ''")
             pcols = {row[1] for row in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
             if "alias" not in pcols:
                 conn.execute("ALTER TABLE pairing_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
@@ -1418,7 +1420,9 @@ class OAuthStore:
                        COALESCE(g.max_profile, 'inherit') AS max_profile,
                        g.alias AS grant_alias,
                        g.client_name AS grant_client_name,
-                       c.client_name AS client_name
+                       g.redirect_host AS grant_redirect_host,
+                       c.client_name AS client_name,
+                       c.redirect_uris_json AS client_redirect_uris_json
                 FROM oauth_tokens t
                 LEFT JOIN oauth_grants g ON t.family_id != '' AND g.family_id = t.family_id
                 LEFT JOIN oauth_clients c ON c.client_id = t.client_id
@@ -1441,6 +1445,20 @@ class OAuthStore:
             client_id = str(row["client_id"] or "")
             family_id = str(row["family_id"] or "").strip()
             client_name = str(row["grant_client_name"] or row["client_name"] or "").strip()
+            redirect_host = str(row["grant_redirect_host"] or "").strip().lower()
+            if not redirect_host:
+                raw_uris_json = str(row["client_redirect_uris_json"] or "").strip()
+                if raw_uris_json:
+                    try:
+                        parsed_uris = json.loads(raw_uris_json)
+                        if isinstance(parsed_uris, list):
+                            for u_item in parsed_uris:
+                                if isinstance(u_item, str) and u_item.strip():
+                                    redirect_host = _redirect_display_host(u_item.strip()).strip().lower()
+                                    if redirect_host:
+                                        break
+                    except Exception:
+                        pass
             if family_id:
                 principal_id = f"oauth:{family_id}"
                 raw_alias = str(row["grant_alias"] or "").strip()
@@ -1454,6 +1472,7 @@ class OAuthStore:
                 "client_id": client_id,
                 "alias": alias,
                 "client_name": client_name,
+                "redirect_host": redirect_host,
                 "auth_kind": "oauth",
                 "resource": str(row["resource"] or ""),
                 "max_profile": normalize_grant_profile(row["max_profile"], default="readonly", strict=False),
