@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Stateless project-root identity, scope derivation, and metadata-only entry-doc discovery."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+from typing import TYPE_CHECKING, Any
+
+from . import config as cfg
+from . import memory_store
+from .security import _is_link_or_junction, _is_sensitive_path
+
+if TYPE_CHECKING:
+    from .context import GatewayContext
+
+PROJECT_MANIFEST_MARKERS: tuple[str, ...] = (
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+)
+PROJECT_DOC_MARKERS: tuple[str, ...] = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+)
+ENTRY_DOC_NAMES: tuple[str, ...] = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "CONTRIBUTING.md",
+    "INDEX.md",
+    "README.md",
+)
+ENTRY_DOC_ORDER: dict[str, int] = {name.lower(): idx for idx, name in enumerate(ENTRY_DOC_NAMES)}
+MAX_ENTRY_DOC_LINE_COUNT_BYTES = 1024 * 1024
+_MAX_MULTI_REPO_CHILD_PROBE = 200
+
+
+@dataclass(frozen=True)
+class ProjectResolution:
+    project_root: Path | None
+    project_rel: str
+    scope: str
+    base_root: Path
+    root_prefix: str
+
+
+def safe_project_scope(name: str) -> str:
+    """Format a directory name into a validated `project:<name>` scope (or `'global'` on invalid names)."""
+    raw = str(name or "").strip()
+    if not raw:
+        return "global"
+    if memory_store._SAFE_PROJECT_RE.match(raw):
+        try:
+            return memory_store.normalize_scope(f"project:{raw}", allow_empty=False)
+        except ValueError:
+            pass
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw)
+    cleaned = re.sub(r"^[^A-Za-z0-9]+", "", cleaned).rstrip("._-")[:80]
+    if not cleaned:
+        return "global"
+    try:
+        return memory_store.normalize_scope(f"project:{cleaned}", allow_empty=False)
+    except ValueError:
+        return "global"
+
+
+def is_valid_git_marker(dir_path: Path) -> bool:
+    """Return True iff `dir_path/.git` exists as a non-symlink directory or worktree gitfile."""
+    git_entry = dir_path / ".git"
+    try:
+        if not os.path.lexists(git_entry) or _is_link_or_junction(git_entry):
+            return False
+        return git_entry.is_dir() or git_entry.is_file()
+    except OSError:
+        return False
+
+
+def _has_regular_marker(dir_path: Path, marker_names: Sequence[str]) -> bool:
+    for m_name in marker_names:
+        cand = dir_path / m_name
+        try:
+            if not os.path.lexists(cand) or _is_link_or_junction(cand):
+                continue
+            if cand.is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def is_multi_repo_parent_dir(stop_root: Path) -> bool:
+    """Detect a non-git parent folder containing one or more child `.git` repositories."""
+    if cfg.is_broad_root_dir(stop_root):
+        return False
+    if is_valid_git_marker(stop_root) or _has_regular_marker(stop_root, PROJECT_MANIFEST_MARKERS):
+        return False
+    child_dirs: list[tuple[str, Path]] = []
+    try:
+        with os.scandir(stop_root) as it:
+            for ent in it:
+                name = ent.name
+                if not name or name.startswith((".", "$")):
+                    continue
+                try:
+                    if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                cp = Path(ent.path)
+                if _is_link_or_junction(cp):
+                    continue
+                child_dirs.append((name.lower(), cp))
+    except OSError:
+        return False
+    child_dirs.sort(key=lambda pair: pair[0])
+    for _, cp in child_dirs[:_MAX_MULTI_REPO_CHILD_PROBE]:
+        if is_valid_git_marker(cp):
+            return True
+    return False
+
+
+def _has_link_between(stop_root: Path, target: Path) -> bool:
+    """Return True if any existing path component from `stop_root` down to `target` is a link/junction."""
+    try:
+        rel_parts = target.relative_to(stop_root).parts
+    except ValueError:
+        return True
+    probe = stop_root
+    if _is_link_or_junction(probe):
+        return True
+    for part in rel_parts:
+        probe = probe / part
+        if not os.path.lexists(probe):
+            break
+        if _is_link_or_junction(probe):
+            return True
+    return False
+
+
+def resolve_project_root_and_scope(
+    ctx: GatewayContext,
+    rel_paths: Sequence[str] | None = None,
+) -> ProjectResolution:
+    """Resolve enclosing project root and `project:<name>` / `'global'` scope across workspace and `@mount`s."""
+    ws_res = ctx.get_workspace_root().resolve(strict=False)
+    extra_roots = ctx.runtime.get_extra_roots()
+
+    ordered_paths: list[str] = []
+    dot_fallback: list[str] = []
+    for rp in rel_paths or ():
+        s = str(rp or "").strip().replace("\\", "/")
+        if not s:
+            continue
+        if s == ".":
+            dot_fallback.append(s)
+        else:
+            ordered_paths.append(s)
+    ordered_paths.extend(dot_fallback)
+    if not ordered_paths:
+        ordered_paths.append(".")
+
+    unscoped_fallback: ProjectResolution | None = None
+    for s in ordered_paths:
+        try:
+            root_prefix = ""
+            stop_root = ws_res
+            raw_target: Path | None = None
+            if s.startswith("@"):
+                parts_m = s.split("/", 1)
+                alias_key = parts_m[0][1:]
+                eroot = extra_roots.get(alias_key)
+                if eroot is None:
+                    continue
+                stop_root = eroot.resolve(strict=False)
+                root_prefix = f"@{alias_key}"
+                sub_s = parts_m[1].strip("/") if len(parts_m) > 1 else ""
+                if sub_s and ".." in sub_s.split("/"):
+                    continue
+                raw_target = (stop_root / sub_s) if (sub_s and sub_s != ".") else stop_root
+            else:
+                p_obj = Path(s)
+                if p_obj.is_absolute():
+                    probe = p_obj.resolve(strict=False)
+                    if probe.is_relative_to(ws_res):
+                        raw_target = probe
+                        stop_root = ws_res
+                    else:
+                        matched = False
+                        for alias, eroot in extra_roots.items():
+                            er_res = eroot.resolve(strict=False)
+                            if probe.is_relative_to(er_res):
+                                raw_target = probe
+                                stop_root = er_res
+                                root_prefix = f"@{alias}"
+                                matched = True
+                                break
+                        if not matched:
+                            continue
+                else:
+                    if ".." in s.split("/"):
+                        continue
+                    raw_target = ws_res if s == "." else (ws_res / s)
+                    stop_root = ws_res
+
+            if raw_target is None or _has_link_between(stop_root, raw_target):
+                continue
+            cur = raw_target.resolve(strict=False)
+            if not cur.is_relative_to(stop_root):
+                continue
+
+            while (not cur.exists() or not cur.is_dir()) and cur != stop_root and cur != cur.parent:
+                parent = cur.parent
+                if not parent.is_relative_to(stop_root):
+                    break
+                cur = parent
+
+            stop_is_broad = cfg.is_broad_root_dir(stop_root)
+            tier1: Path | None = None
+            tier2: Path | None = None
+            tier3: Path | None = None
+
+            walk = cur
+            while walk.is_relative_to(stop_root):
+                if stop_is_broad and walk == stop_root:
+                    break
+                if is_valid_git_marker(walk):
+                    tier1 = walk
+                    break
+                if tier2 is None and _has_regular_marker(walk, PROJECT_MANIFEST_MARKERS):
+                    tier2 = walk
+                if tier3 is None and _has_regular_marker(walk, PROJECT_DOC_MARKERS):
+                    tier3 = walk
+                if walk == stop_root or walk == walk.parent:
+                    break
+                walk = walk.parent
+
+            chosen: Path | None = None
+            if (
+                tier1 is None
+                and tier2 is None
+                and (tier3 is None or tier3 == stop_root)
+                and not stop_is_broad
+                and is_multi_repo_parent_dir(stop_root)
+            ):
+                if cur != stop_root:
+                    rel_parts = cur.relative_to(stop_root).parts
+                    if rel_parts:
+                        first_dir = stop_root / rel_parts[0]
+                        if first_dir.is_dir() and not _is_link_or_junction(first_dir):
+                            chosen = first_dir
+            else:
+                chosen = tier1 or tier2 or tier3
+                if chosen is None and not stop_is_broad:
+                    chosen = stop_root
+
+            if chosen is None:
+                if unscoped_fallback is None:
+                    unscoped_fallback = ProjectResolution(
+                        project_root=None,
+                        project_rel=(root_prefix or "."),
+                        scope="global",
+                        base_root=stop_root,
+                        root_prefix=root_prefix,
+                    )
+                continue
+
+            rel_sub = chosen.relative_to(stop_root).as_posix()
+            if root_prefix:
+                project_rel = f"{root_prefix}/{rel_sub}" if rel_sub != "." else root_prefix
+            else:
+                project_rel = "." if rel_sub == "." else rel_sub
+            return ProjectResolution(
+                project_root=chosen,
+                project_rel=project_rel,
+                scope=safe_project_scope(chosen.name),
+                base_root=stop_root,
+                root_prefix=root_prefix,
+            )
+        except Exception:
+            continue
+
+    if unscoped_fallback is not None:
+        return unscoped_fallback
+    if cfg.is_broad_root_dir(ws_res) or is_multi_repo_parent_dir(ws_res):
+        return ProjectResolution(None, ".", "global", ws_res, "")
+    return ProjectResolution(ws_res, ".", safe_project_scope(ws_res.name), ws_res, "")
+
+
+def derive_project_scope_for_paths(
+    ctx: GatewayContext,
+    rel_paths: Sequence[str] | None = None,
+) -> str:
+    """Derive `project:<name>` or `'global'` for activity logs and checkpoint path filtering."""
+    res = resolve_project_root_and_scope(ctx, rel_paths)
+    if res.project_root is not None and res.scope != "global":
+        return res.scope
+
+    extra_roots = ctx.runtime.get_extra_roots()
+    for rp in rel_paths or ():
+        s = str(rp or "").strip().replace("\\", "/")
+        if not s or s == "." or s.startswith("/"):
+            continue
+        raw_parts = [seg for seg in s.split("/") if seg and seg != "."]
+        if not raw_parts or ".." in raw_parts or ":" in raw_parts[0]:
+            continue
+        segs = raw_parts
+        if segs[0].startswith("@"):
+            alias_key = segs[0][1:]
+            eroot = extra_roots.get(alias_key)
+            if eroot is None:
+                continue
+            er_res = eroot.resolve(strict=False)
+            if cfg.is_broad_root_dir(er_res) or is_multi_repo_parent_dir(er_res):
+                if len(segs) >= 2:
+                    cand_scope = safe_project_scope(segs[1])
+                    if cand_scope != "global":
+                        return cand_scope
+            else:
+                cand_scope = safe_project_scope(er_res.name)
+                if cand_scope != "global":
+                    return cand_scope
+        elif len(segs) >= 2:
+            cand_scope = safe_project_scope(segs[0])
+            if cand_scope != "global":
+                return cand_scope
+    return res.scope
+
+
+def _count_file_lines_streaming(path: Path, max_bytes: int = MAX_ENTRY_DOC_LINE_COUNT_BYTES) -> tuple[bool, int | None]:
+    """Verify non-binary head and count lines up to `max_bytes` without decoding prose."""
+    total_read = 0
+    newlines = 0
+    last_byte = b""
+    checked_head = False
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            if not checked_head:
+                if b"\x00" in chunk[:4096]:
+                    return False, None
+                checked_head = True
+            total_read += len(chunk)
+            if total_read > max_bytes:
+                return True, None
+            newlines += chunk.count(b"\n")
+            last_byte = chunk[-1:]
+    if total_read == 0:
+        return True, 0
+    return True, newlines + (0 if last_byte == b"\n" else 1)
+
+
+def collect_entry_docs_metadata(
+    ctx: GatewayContext,
+    scan_dir: Path | None,
+    base_root: Path,
+    root_prefix: str = "",
+) -> list[dict[str, Any]]:
+    """Collect metadata-only `{path, lines}` (or `{path, bytes}`) for canonical entry docs in `scan_dir`."""
+    if scan_dir is None:
+        return []
+    target = scan_dir.resolve(strict=False)
+    jail = base_root.resolve(strict=False)
+    if not target.is_relative_to(jail) or _has_link_between(jail, target):
+        return []
+    matched: list[tuple[int, str, Path, os.stat_result]] = []
+    try:
+        with os.scandir(target) as it:
+            for ent in it:
+                order = ENTRY_DOC_ORDER.get(ent.name.lower())
+                if order is None:
+                    continue
+                try:
+                    if ent.is_symlink() or not ent.is_file(follow_symlinks=False):
+                        continue
+                    st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_nlink > 1:
+                    continue
+                cp = Path(ent.path)
+                if _is_link_or_junction(cp):
+                    continue
+                try:
+                    rel_posix = cp.resolve(strict=False).relative_to(jail).as_posix()
+                except ValueError:
+                    continue
+                if _is_sensitive_path(ctx, cp, rel_posix, base_root=jail):
+                    continue
+                disp = f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
+                matched.append((order, disp, cp, st))
+    except OSError:
+        return []
+
+    matched.sort(key=lambda item: (item[0], item[1].lower()))
+    docs: list[dict[str, Any]] = []
+    for _ord, disp, cp, st in matched:
+        try:
+            if st.st_size > MAX_ENTRY_DOC_LINE_COUNT_BYTES:
+                with open(cp, "rb") as fh:
+                    if b"\x00" in fh.read(4096):
+                        continue
+                docs.append({"path": disp, "bytes": int(st.st_size)})
+                continue
+            is_text, line_cnt = _count_file_lines_streaming(cp)
+            if not is_text:
+                continue
+            if line_cnt is None:
+                docs.append({"path": disp, "bytes": int(st.st_size)})
+            else:
+                docs.append({"path": disp, "lines": int(line_cnt)})
+        except OSError:
+            continue
+    return docs

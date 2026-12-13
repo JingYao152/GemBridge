@@ -360,6 +360,10 @@ async def call_mcp_tool(
             qp_spec["include"] = raw_inc.strip()
         if "tree_max_entries" in arguments and arguments["tree_max_entries"] is not None:
             qp_spec["tree_max_entries"] = arguments["tree_max_entries"]
+        if "path" in arguments and arguments["path"] is not None:
+            path_val = str(arguments["path"]).strip()
+            if path_val:
+                qp_spec["path"] = path_val
         if "project" in arguments and arguments["project"] is not None:
             proj_val = str(arguments["project"]).strip()
             if proj_val:

@@ -184,6 +184,7 @@ def _safe_subprocess_env(
 
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(ws)
     env["NoDefaultCurrentDirectoryInExePath"] = "1"
     if os.name == "nt":
@@ -571,6 +572,25 @@ def _resolve_rg_exec(ctx: GatewayContext) -> str:
     )
 
 
+def build_readonly_git_prefix(git_bin: str) -> list[str]:
+    """Hardened non-interactive read-only Git invocation prefix (disables fsmonitor, hooks, optional locks, ext remotes)."""
+    return [
+        git_bin,
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "protocol.ext.allow=never",
+    ]
+
+
 def _is_inside_workspace_git_repo(
     ctx: GatewayContext,
     start_dir: Path,
@@ -579,8 +599,12 @@ def _is_inside_workspace_git_repo(
 ) -> bool:
     cur = start_dir.resolve()
     ws = (base_root if base_root is not None else ctx.get_workspace_root()).resolve()
+    ws_is_broad = cfg.is_broad_root_dir(ws)
     while True:
-        if (cur / ".git").exists():
+        if ws_is_broad and cur == ws:
+            return False
+        git_entry = cur / ".git"
+        if os.path.lexists(git_entry) and not _is_link_or_junction(git_entry) and (git_entry.is_dir() or git_entry.is_file()):
             return True
         if cur == ws or cur.parent == cur:
             return False
@@ -771,6 +795,28 @@ def _build_git_argv(
     subcmd = rest[0]
     sub_args = rest[1:]
 
+    # Block symlink/junction .git entries and broad-root .git across ALL git subcommands
+    _cur_git = effective_cwd.resolve()
+    _ws_git = active_root.resolve()
+    _ws_is_broad = cfg.is_broad_root_dir(_ws_git)
+    while True:
+        _git_ent = _cur_git / ".git"
+        if os.path.lexists(_git_ent):
+            if _is_link_or_junction(_git_ent):
+                raise GatewayPermissionError(
+                    "Refusing symlinked or junction .git entry",
+                    hint="Point git at a real repository directory inside WORKSPACE_ROOT without symlinked .git.",
+                )
+            if _ws_is_broad and _cur_git == _ws_git:
+                raise GatewayPermissionError(
+                    "Refusing git execution against a broad drive/home root .git repository",
+                    hint="Pass cwd='<project-subdir>' to run git inside a specific project repository.",
+                )
+            break
+        if _cur_git == _ws_git or _cur_git.parent == _cur_git:
+            break
+        _cur_git = _cur_git.parent
+
     eff_prof_norm = (
         effective_profile
         if effective_profile is not None
@@ -802,17 +848,7 @@ def _build_git_argv(
                     hint="Use tool='wt' with args ['list', '<repo>'] for full worktree details.",
                 )
         git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
-        return [
-            git_bin,
-            "--no-pager",
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "protocol.ext.allow=never",
-            *rest,
-        ], effective_cwd, active_root
+        return [*build_readonly_git_prefix(git_bin), *rest], effective_cwd, active_root
 
     value_skip_flags = GIT_VALUE_SKIP_BY_SUBCMD.get(subcmd, set())
     after_dashdash = False
@@ -1035,10 +1071,21 @@ def _build_git_argv(
             else:
                 rest = [*rest, *GIT_SENSITIVE_ADD_EXCLUDES]
 
+    is_ro_git = _is_tool_call_readonly("git", rest)
     if subcmd in ("diff", "show", "log"):
         rest = [subcmd, "--no-ext-diff", "--no-textconv", *rest[1:]]
+    elif subcmd == "blame":
+        rest = [subcmd, "--no-textconv", *rest[1:]]
+    elif subcmd == "reflog" and is_ro_git:
+        r_tail = rest[1:]
+        if r_tail and r_tail[0] == "show":
+            rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail[1:]]
+        elif not r_tail or r_tail[0].lower() not in ("exists", "list", "expire", "delete", "drop"):
+            rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail]
 
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
+    if is_ro_git:
+        return [*build_readonly_git_prefix(git_bin), *rest], effective_cwd, active_root
     return [
         git_bin,
         "--no-pager",
