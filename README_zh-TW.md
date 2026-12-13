@@ -1,4 +1,4 @@
-# GemBridge
+# <img src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/logo.svg" alt="GemBridge Logo" width="40" align="absmiddle"> GemBridge
 
 [English](https://github.com/mingzi206-gh/GemBridge/blob/main/README.md) | [简体中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh.md) | **繁體中文** | [日本語](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ja.md) | [Español](https://github.com/mingzi206-gh/GemBridge/blob/main/README_es.md) | [한국어](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ko.md) | [安全政策](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [更新日誌](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
 

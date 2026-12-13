@@ -1,4 +1,4 @@
-# GemBridge
+# <img src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/logo.svg" alt="GemBridge Logo" width="40" align="absmiddle"> GemBridge
 
 [![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
 [![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)

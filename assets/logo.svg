@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="ga-tile" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272A34"/>
+      <stop offset="55%" stop-color="#171920"/>
+      <stop offset="100%" stop-color="#0E1015"/>
+    </linearGradient>
+    <linearGradient id="ga-rim" x1="256" y1="28" x2="256" y2="484" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#94A3B8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="ga-arch" x1="256" y1="90" x2="256" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="45%" stop-color="#3B82F6"/>
+      <stop offset="85%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="ga-deck" x1="256" y1="372" x2="256" y2="442" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="48%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="ga-gem-tl" x1="186" y1="44" x2="256" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="ga-gem-tr" x1="256" y1="44" x2="326" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="ga-gem-bl" x1="186" y1="120" x2="256" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="ga-gem-br" x1="326" y1="120" x2="256" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <radialGradient id="ga-gem-core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#CFFAFE"/>
+      <stop offset="100%" stop-color="#60A5FA" stop-opacity="0.25"/>
+    </radialGradient>
+    <filter id="ga-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#ga-tile)"/>
+  <rect x="34" y="34" width="444" height="444" rx="98" stroke="url(#ga-rim)" stroke-width="3" fill="none"/>
+  <g transform="translate(56, 56) scale(0.78125)">
+    <g>
+      <path d="M 100.00 374.00 L 100.00 274.00 A 156.00 156.00 0 0 1 183.97 135.63 L 197.82 162.24 A 126.00 126.00 0 0 0 130.00 274.00 L 130.00 374.00 Z M 328.03 135.63 A 156.00 156.00 0 0 1 412.00 274.00 L 412.00 374.00 L 382.00 374.00 L 382.00 274.00 A 126.00 126.00 0 0 0 314.18 162.24 Z" fill="url(#ga-arch)"/>
+      <path d="M 152.00 374.00 L 152.00 274.00 A 104.00 104.00 0 0 1 217.04 177.57 L 228.28 205.39 A 74.00 74.00 0 0 0 182.00 274.00 L 182.00 374.00 Z M 294.96 177.57 A 104.00 104.00 0 0 1 360.00 274.00 L 360.00 374.00 L 330.00 374.00 L 330.00 274.00 A 74.00 74.00 0 0 0 283.72 205.39 Z" fill="url(#ga-arch)"/>
+      <path d="M 56 374 L 456 374 L 456 394 C 424 394, 398 406, 396 426 L 396 440 L 366 440 L 366 422 C 332 406, 296 398, 256 398 C 216 398, 180 406, 146 422 L 146 440 L 116 440 L 116 426 C 114 406, 88 394, 56 394 Z" fill="url(#ga-deck)"/>
+      <path d="M 62 374 L 450 374" stroke="#F8FAFC" stroke-opacity="0.7" stroke-width="2.5" stroke-linecap="round"/>
+      <g filter="url(#ga-glow)">
+        <polygon points="256,48 234,102 184,124 256,124" fill="url(#ga-gem-tl)"/>
+        <polygon points="256,48 278,102 328,124 256,124" fill="url(#ga-gem-tr)"/>
+        <polygon points="184,124 234,146 256,200 256,124" fill="url(#ga-gem-bl)"/>
+        <polygon points="328,124 278,146 256,200 256,124" fill="url(#ga-gem-br)"/>
+        <polygon points="256,80 267,113 296,124 267,135 256,168 245,135 216,124 245,113" fill="url(#ga-gem-core)"/>
+        <polygon points="256,80 256,124 216,124 245,113" fill="#FFFFFF" fill-opacity="0.55"/>
+        <polygon points="256,80 267,113 296,124 256,124" fill="#E0F2FE" fill-opacity="0.35"/>
+      </g>
+    </g>
+  </g>
+</svg>
