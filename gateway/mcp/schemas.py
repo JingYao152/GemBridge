@@ -138,8 +138,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "path": {"type": "string"},
                 "symbol": {"type": "string", "description": "Optional class/function/heading name."},
-                "start_line": {"type": "integer", "minimum": 1, "default": 1},
-                "end_line": {"type": "integer", "minimum": 1, "default": 350},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
                 "line_numbers": {"type": "boolean", "default": False, "description": "Prefix lines with 'L<n>: '."},
                 "known_etag": {"type": "string", "description": "Optional ETag from a prior files_read; unchanged slices return a receipt without content."},
             },
@@ -163,8 +163,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "properties": {
                             "path": {"type": "string"},
                             "symbol": {"type": "string"},
-                            "start_line": {"type": "integer", "minimum": 1, "default": 1},
-                            "end_line": {"type": "integer", "minimum": 1, "default": 200},
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "end_line": {"type": "integer", "minimum": 1},
                             "line_numbers": {"type": "boolean"},
                         },
                         "required": ["path"],

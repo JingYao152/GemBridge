@@ -149,8 +149,10 @@ def resolve_project_root_and_scope(
     rel_paths: Sequence[str] | None = None,
 ) -> ProjectResolution:
     """Resolve enclosing project root and `project:<name>` / `'global'` scope across workspace and `@mount`s."""
-    ws_res = ctx.get_workspace_root().resolve(strict=False)
+    raw_ws = ctx.get_workspace_root()
+    ws_res = raw_ws.resolve(strict=False)
     extra_roots = ctx.runtime.get_extra_roots()
+    extra_roots_low = {k.lower(): (k, v) for k, v in extra_roots.items()}
 
     ordered_paths: list[str] = []
     dot_fallback: list[str] = []
@@ -162,6 +164,7 @@ def resolve_project_root_and_scope(
             dot_fallback.append(s)
         else:
             ordered_paths.append(s)
+    had_explicit_non_dot = bool(ordered_paths)
     ordered_paths.extend(dot_fallback)
     if not ordered_paths:
         ordered_paths.append(".")
@@ -175,11 +178,12 @@ def resolve_project_root_and_scope(
             if s.startswith("@"):
                 parts_m = s.split("/", 1)
                 alias_key = parts_m[0][1:]
-                eroot = extra_roots.get(alias_key)
-                if eroot is None:
+                matched_er = extra_roots_low.get(alias_key.lower())
+                if matched_er is None:
                     continue
+                canon_alias, eroot = matched_er
                 stop_root = eroot.resolve(strict=False)
-                root_prefix = f"@{alias_key}"
+                root_prefix = f"@{canon_alias}"
                 sub_s = parts_m[1].strip("/") if len(parts_m) > 1 else ""
                 if sub_s and ".." in sub_s.split("/"):
                     continue
@@ -187,8 +191,14 @@ def resolve_project_root_and_scope(
             else:
                 p_obj = Path(s)
                 if p_obj.is_absolute():
+                    if ".." in p_obj.parts or _is_link_or_junction(p_obj):
+                        continue
                     probe = p_obj.resolve(strict=False)
                     if probe.is_relative_to(ws_res):
+                        if (p_obj.is_relative_to(ws_res) and _has_link_between(ws_res, p_obj)) or (
+                            p_obj.is_relative_to(raw_ws) and _has_link_between(raw_ws, p_obj)
+                        ):
+                            continue
                         raw_target = probe
                         stop_root = ws_res
                     else:
@@ -196,6 +206,10 @@ def resolve_project_root_and_scope(
                         for alias, eroot in extra_roots.items():
                             er_res = eroot.resolve(strict=False)
                             if probe.is_relative_to(er_res):
+                                if (p_obj.is_relative_to(er_res) and _has_link_between(er_res, p_obj)) or (
+                                    p_obj.is_relative_to(eroot) and _has_link_between(eroot, p_obj)
+                                ):
+                                    break
                                 raw_target = probe
                                 stop_root = er_res
                                 root_prefix = f"@{alias}"
@@ -288,6 +302,9 @@ def resolve_project_root_and_scope(
 
     if unscoped_fallback is not None:
         return unscoped_fallback
+    if had_explicit_non_dot:
+        # Explicit non-'.' paths were all unmounted/rejected/outside jail: never misattribute them to ws_res.
+        return ProjectResolution(None, ".", "global", ws_res, "")
     if cfg.is_broad_root_dir(ws_res) or is_multi_repo_parent_dir(ws_res):
         return ProjectResolution(None, ".", "global", ws_res, "")
     return ProjectResolution(ws_res, ".", safe_project_scope(ws_res.name), ws_res, "")
@@ -303,6 +320,7 @@ def derive_project_scope_for_paths(
         return res.scope
 
     extra_roots = ctx.runtime.get_extra_roots()
+    extra_roots_low = {k.lower(): v for k, v in extra_roots.items()}
     for rp in rel_paths or ():
         s = str(rp or "").strip().replace("\\", "/")
         if not s or s == "." or s.startswith("/"):
@@ -313,7 +331,7 @@ def derive_project_scope_for_paths(
         segs = raw_parts
         if segs[0].startswith("@"):
             alias_key = segs[0][1:]
-            eroot = extra_roots.get(alias_key)
+            eroot = extra_roots_low.get(alias_key.lower())
             if eroot is None:
                 continue
             er_res = eroot.resolve(strict=False)
@@ -333,9 +351,19 @@ def derive_project_scope_for_paths(
     return res.scope
 
 
-def _inspect_entry_doc_file(path: Path, max_bytes: int = MAX_ENTRY_DOC_LINE_COUNT_BYTES) -> dict[str, int] | None:
-    """Safely open an entry doc with O_NOFOLLOW/fstat hardlink checks, sniff binary head, and count lines."""
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+def _inspect_entry_doc_file(
+    path: Path,
+    max_bytes: int = MAX_ENTRY_DOC_LINE_COUNT_BYTES,
+    *,
+    expected_dev_ino: tuple[int, int] | None = None,
+) -> dict[str, int] | None:
+    """Safely open an entry doc with O_NOFOLLOW/fstat hardlink & dev/ino checks, sniff binary head, and count lines."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     fd = os.open(str(path), flags)
     try:
         fh = os.fdopen(fd, "rb")
@@ -345,6 +373,8 @@ def _inspect_entry_doc_file(path: Path, max_bytes: int = MAX_ENTRY_DOC_LINE_COUN
     with fh:
         fst = os.fstat(fh.fileno())
         if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+            return None
+        if expected_dev_ino is not None and (fst.st_dev, fst.st_ino) != expected_dev_ino:
             return None
         if fst.st_size > max_bytes:
             if b"\x00" in fh.read(4096):
@@ -379,13 +409,17 @@ def collect_entry_docs_metadata(
     root_prefix: str = "",
 ) -> list[dict[str, Any]]:
     """Collect metadata-only `{path, lines}` (or `{path, bytes}`) for canonical entry docs in `scan_dir`."""
-    if scan_dir is None:
+    if scan_dir is None or _is_link_or_junction(scan_dir):
+        return []
+    jail = base_root.resolve(strict=False)
+    if (scan_dir.is_relative_to(jail) and _has_link_between(jail, scan_dir)) or (
+        scan_dir.is_relative_to(base_root) and _has_link_between(base_root, scan_dir)
+    ):
         return []
     target = scan_dir.resolve(strict=False)
-    jail = base_root.resolve(strict=False)
     if not target.is_relative_to(jail) or _has_link_between(jail, target):
         return []
-    matched: list[tuple[int, str, Path]] = []
+    matched: list[tuple[int, str, Path, tuple[int, int]]] = []
     try:
         with os.scandir(target) as it:
             for ent in it:
@@ -413,15 +447,15 @@ def collect_entry_docs_metadata(
                 if _is_sensitive_path(ctx, cp, rel_posix, base_root=jail):
                     continue
                 disp = f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
-                matched.append((order, disp, cp))
+                matched.append((order, disp, cp, (st.st_dev, st.st_ino)))
     except OSError:
         return []
 
     matched.sort(key=lambda item: (item[0], item[1].lower()))
     docs: list[dict[str, Any]] = []
-    for _ord, disp, cp in matched:
+    for _ord, disp, cp, dev_ino in matched:
         try:
-            meta = _inspect_entry_doc_file(cp)
+            meta = _inspect_entry_doc_file(cp, expected_dev_ino=dev_ino)
             if meta is not None:
                 docs.append({"path": disp, **meta})
         except OSError:

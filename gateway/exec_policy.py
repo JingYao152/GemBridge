@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -313,6 +314,15 @@ def extract_wt_merge_repo_from_argv(argv: list[str]) -> Path | None:
     return None
 
 
+def _is_git_status_verbose_flag(tok: str) -> bool:
+    """Return True for `-v`/`-vv`/`--verbose` (and unambiguous Git prefixes like `--ver`) on `git status`."""
+    low = tok.lower()
+    if low.startswith("--"):
+        opt = low.split("=", 1)[0]
+        return len(opt) >= 3 and "--verbose".startswith(opt)
+    return tok.startswith("-") and "v" in tok[1:]
+
+
 def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
     if not isinstance(tool, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         return False
@@ -339,13 +349,19 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
         sub = args[idx]
         if sub not in GIT_READONLY_SUBCOMMANDS:
             return False
+        if sub == "status":
+            for tok in args[idx + 1 :]:
+                if tok == "--":
+                    break
+                if _is_git_status_verbose_flag(tok):
+                    return False
         if sub == "reflog":
             for tok in args[idx + 1 :]:
                 if tok == "--":
                     break
                 if tok.startswith("-"):
                     continue
-                if tok.lower() in ("expire", "delete", "drop"):
+                if tok.lower() in ("expire", "delete", "drop", "write"):
                     return False
                 break
         if sub == "branch":
@@ -591,6 +607,140 @@ def build_readonly_git_prefix(git_bin: str) -> list[str]:
     ]
 
 
+def _read_regular_git_pointer_line(file_path: Path, *, label: str) -> tuple[str | None, str]:
+    """Safely read the first line of a non-symlink, non-hardlinked Git pointer file (`.git` or `commondir`)."""
+    if _is_link_or_junction(file_path):
+        return None, f"Refusing symlinked or junction {label}"
+    try:
+        st = os.stat(file_path, follow_symlinks=False)
+    except OSError:
+        return None, f"Cannot stat {label}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"Refusing non-regular {label}"
+    if st.st_nlink > 1:
+        return None, f"Refusing hardlinked {label}"
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(str(file_path), flags)
+    except OSError:
+        return None, f"Cannot open {label}"
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        with fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1 or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                return None, f"Refusing modified or hardlinked {label}"
+            raw = fh.read(4096)
+    except OSError:
+        return None, f"Cannot read {label}"
+    if b"\x00" in raw:
+        return None, f"Invalid binary {label}"
+    if len(raw) == 4096 and b"\n" not in raw:
+        return None, f"Oversized {label}"
+    first_line = raw.decode("utf-8", errors="replace").splitlines()[0].strip() if raw.strip() else ""
+    return first_line, ""
+
+
+def _validate_gitdir_target_path(
+    ctx: GatewayContext,
+    raw_target: str,
+    *,
+    base_dir: Path,
+    cur_dir: Path,
+    active_root: Path,
+    label: str,
+) -> tuple[Path | None, str]:
+    if not raw_target or any(ord(ch) < 32 for ch in raw_target):
+        return None, f"Invalid {label} target"
+    t_path = Path(raw_target)
+    if not t_path.is_absolute():
+        t_path = base_dir / t_path
+    if _is_link_or_junction(t_path):
+        return None, f"Refusing symlinked or junction {label} target"
+    target_res = t_path.resolve(strict=False)
+    if cfg._paths_same_or_inside(target_res, ctx.home_dir):
+        return None, f"Refusing {label} pointing into control-plane home directory"
+    if cfg.is_os_protected_system_path(target_res):
+        return None, f"Refusing {label} pointing into OS-protected system directory"
+    if cfg.is_broad_root_dir(target_res):
+        return None, f"Refusing {label} pointing to a filesystem/home root"
+    # For nested subdirectories inside a workspace/mount, require target to stay inside active_root
+    # (allows legitimate submodules at ../.git/modules/* and standalone worktrees mounted as WORKSPACE_ROOT or @mount).
+    is_mounted_root = cfg._is_same_file(cur_dir, active_root) and (
+        cfg._is_same_file(active_root, ctx.get_workspace_root())
+        or any(cfg._is_same_file(active_root, er) for er in ctx.runtime.get_extra_roots().values())
+    )
+    if not is_mounted_root and not cfg._paths_same_or_inside(target_res, active_root):
+        return None, f"Refusing nested {label} pointing outside WORKSPACE_ROOT"
+    return target_res, ""
+
+
+def _validate_git_entry_target(
+    ctx: GatewayContext,
+    git_entry: Path,
+    *,
+    cur_dir: Path,
+    active_root: Path,
+) -> tuple[bool, str]:
+    """Validate a `.git` directory or worktree gitfile against symlink, hardlink, and external gitdir escapes."""
+    if _is_link_or_junction(git_entry):
+        return False, "Refusing symlinked or junction .git entry"
+    try:
+        st = os.stat(git_entry, follow_symlinks=False)
+    except OSError:
+        return False, "Cannot stat .git entry"
+    if stat.S_ISDIR(st.st_mode):
+        gitdir_res = git_entry.resolve(strict=False)
+    elif stat.S_ISREG(st.st_mode):
+        if st.st_nlink > 1:
+            return False, "Refusing hardlinked .git file"
+        first_line, read_err = _read_regular_git_pointer_line(git_entry, label=".git file")
+        if first_line is None:
+            return False, read_err
+        if not first_line.lower().startswith("gitdir:"):
+            return False, "Invalid .git file (missing gitdir: pointer)"
+        raw_target = first_line[len("gitdir:") :].strip()
+        gitdir_res, target_err = _validate_gitdir_target_path(
+            ctx,
+            raw_target,
+            base_dir=git_entry.parent,
+            cur_dir=cur_dir,
+            active_root=active_root,
+            label=".git gitdir",
+        )
+        if gitdir_res is None:
+            return False, target_err
+    else:
+        return False, "Refusing non-regular .git entry"
+
+    # Also validate worktree/custom `commondir` pointers inside the resolved gitdir against escapes.
+    commondir_file = gitdir_res / "commondir"
+    if os.path.lexists(commondir_file):
+        c_line, c_err = _read_regular_git_pointer_line(commondir_file, label=".git commondir file")
+        if c_line is None:
+            return False, c_err
+        c_res, ct_err = _validate_gitdir_target_path(
+            ctx,
+            c_line,
+            base_dir=gitdir_res,
+            cur_dir=cur_dir,
+            active_root=active_root,
+            label=".git commondir",
+        )
+        if c_res is None:
+            return False, ct_err
+    return True, ""
+
+
 def _is_inside_workspace_git_repo(
     ctx: GatewayContext,
     start_dir: Path,
@@ -599,13 +749,18 @@ def _is_inside_workspace_git_repo(
 ) -> bool:
     cur = start_dir.resolve()
     ws = (base_root if base_root is not None else ctx.get_workspace_root()).resolve()
+    if not cfg._paths_same_or_inside(cur, ws):
+        return False
     ws_is_broad = cfg.is_broad_root_dir(ws)
     while True:
         if ws_is_broad and cur == ws:
             return False
         git_entry = cur / ".git"
-        if os.path.lexists(git_entry) and not _is_link_or_junction(git_entry) and (git_entry.is_dir() or git_entry.is_file()):
-            return True
+        if os.path.lexists(git_entry):
+            # Stop at the FIRST enclosing .git entry so a symlink/junction/crafted nested .git
+            # never climbs past itself into an outer valid repo.
+            ok_git, _reason = _validate_git_entry_target(ctx, git_entry, cur_dir=cur, active_root=ws)
+            return ok_git
         if cur == ws or cur.parent == cur:
             return False
         cur = cur.parent
@@ -795,27 +950,38 @@ def _build_git_argv(
     subcmd = rest[0]
     sub_args = rest[1:]
 
-    # Block symlink/junction .git entries and broad-root .git across ALL git subcommands
+    # Block symlink/junction/hardlink/external-gitdir .git entries and broad-root .git across ALL git subcommands
     _cur_git = effective_cwd.resolve()
     _ws_git = active_root.resolve()
     _ws_is_broad = cfg.is_broad_root_dir(_ws_git)
     while True:
         _git_ent = _cur_git / ".git"
         if os.path.lexists(_git_ent):
-            if _is_link_or_junction(_git_ent):
-                raise GatewayPermissionError(
-                    "Refusing symlinked or junction .git entry",
-                    hint="Point git at a real repository directory inside WORKSPACE_ROOT without symlinked .git.",
-                )
             if _ws_is_broad and _cur_git == _ws_git:
                 raise GatewayPermissionError(
                     "Refusing git execution against a broad drive/home root .git repository",
                     hint="Pass cwd='<project-subdir>' to run git inside a specific project repository.",
                 )
+            ok_git, git_err = _validate_git_entry_target(ctx, _git_ent, cur_dir=_cur_git, active_root=_ws_git)
+            if not ok_git:
+                raise GatewayPermissionError(
+                    git_err,
+                    hint="Point git at a real repository directory inside WORKSPACE_ROOT without symlinked, hardlinked, or external-gitdir .git.",
+                )
             break
         if _cur_git == _ws_git or _cur_git.parent == _cur_git:
             break
         _cur_git = _cur_git.parent
+
+    if subcmd == "status":
+        for tok in sub_args:
+            if tok == "--":
+                break
+            if _is_git_status_verbose_flag(tok):
+                raise GatewayPermissionError(
+                    f"Blocked git status flag '{tok}' (runs internal diff without --no-textconv)",
+                    hint="Use 'git status' without -v/--verbose, and run 'git diff' (hardened with --no-textconv) for diffs.",
+                )
 
     eff_prof_norm = (
         effective_profile
@@ -1076,12 +1242,26 @@ def _build_git_argv(
         rest = [subcmd, "--no-ext-diff", "--no-textconv", *rest[1:]]
     elif subcmd == "blame":
         rest = [subcmd, "--no-textconv", *rest[1:]]
-    elif subcmd == "reflog" and is_ro_git:
+    elif subcmd == "reflog":
         r_tail = rest[1:]
-        if r_tail and r_tail[0] == "show":
-            rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail[1:]]
-        elif not r_tail or r_tail[0].lower() not in ("exists", "list", "expire", "delete", "drop"):
-            rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail]
+        first_reflog_op = ""
+        for tok in r_tail:
+            if tok == "--":
+                break
+            if tok.startswith("-"):
+                continue
+            first_reflog_op = tok.lower()
+            break
+        if first_reflog_op in ("expire", "delete", "drop", "write"):
+            raise GatewayPermissionError(
+                f"Mutating git reflog action '{first_reflog_op}' is not allowed",
+                hint="Only read-only 'git reflog [show|exists|list]' inspection is allowed.",
+            )
+        if is_ro_git:
+            if r_tail and r_tail[0] == "show":
+                rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail[1:]]
+            elif not r_tail or r_tail[0].lower() not in ("exists", "list", "expire", "delete", "drop", "write"):
+                rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail]
 
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
     if is_ro_git:

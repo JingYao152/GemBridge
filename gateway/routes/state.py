@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse
 
 from .. import config as cfg
 from .. import mcp_server
+from .. import memory_store
 from .. import office_ops
 from ..collab_store import MAX_RESUME_STALE_AFTER_SEC
 from ..context import GatewayContext
@@ -33,7 +34,6 @@ from ..project_identity import (
     derive_project_scope_for_paths,
     is_multi_repo_parent_dir,
     resolve_project_root_and_scope,
-    safe_project_scope,
 )
 from ..security import (
     BodyTooLargeError,
@@ -137,7 +137,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
         "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
         "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=) -> returns next_since_seq & has_more",
-        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules, with freshness fields (?scope=&thread_id=&stale_after_sec=)",
+        "GET /v1/collab/resume": "Resume bundle: latest handoff, directives, recent posts, active leases, checkpoints & pinned rules, with freshness fields (?scope=&path=&thread_id=&stale_after_sec=)",
         "GET /v1/collab/leases": "List active advisory file leases",
     }
     if eff_builtin_memory:
@@ -767,7 +767,13 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
             path_scope = ""
             if path_raw:
                 path_scope = resolve_project_root_and_scope(ctx, [resume_target_rel]).scope
-            bundle_scope = scope if scope else (path_scope if (path_raw and path_scope != "global") else "")
+            norm_req_scope = memory_store.normalize_scope(scope, allow_empty=True) if scope else ""
+            if scope:
+                bundle_scope = norm_req_scope
+            elif path_raw:
+                bundle_scope = path_scope
+            else:
+                bundle_scope = ""
             bundle = ctx.collab.get_resume_bundle(
                 scope=bundle_scope,
                 thread_id=thread_id,
@@ -777,14 +783,10 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
             is_broad_ws = cfg.is_broad_root_dir(ws)
             is_multi_parent = (not is_broad_ws) and is_multi_repo_parent_dir(ws)
             eff_proj_scope = ""
-            if scope.startswith("project:"):
-                cand_s = safe_project_scope(scope[len("project:") :])
-                eff_proj_scope = "" if cand_s == "global" else cand_s
-            elif scope and scope != "global":
-                cand_s = safe_project_scope(scope)
-                eff_proj_scope = "" if cand_s == "global" else cand_s
+            if scope:
+                eff_proj_scope = norm_req_scope if norm_req_scope.startswith("project:") else ""
             elif path_raw:
-                eff_proj_scope = path_scope if path_scope != "global" else ""
+                eff_proj_scope = path_scope if path_scope.startswith("project:") else ""
             else:
                 ho = bundle.get("latest_handoff")
                 ho_sc = str(ho.get("scope") or "") if isinstance(ho, dict) else ""
@@ -798,11 +800,16 @@ async def handle_collab_resume(ctx: GatewayContext, request: Request) -> JSONRes
                     ws_sc = resolve_project_root_and_scope(ctx).scope
                     eff_proj_scope = ws_sc if ws_sc.startswith("project:") else ""
 
-            should_filter_cps = eff_proj_scope.startswith("project:") and (
+            cp_filter_scope = ""
+            if eff_proj_scope.startswith("project:") and (
                 bool(scope) or bool(path_raw) or is_broad_ws or is_multi_parent
-            )
-            if should_filter_cps:
-                target_low = eff_proj_scope.lower()
+            ):
+                cp_filter_scope = eff_proj_scope
+            elif bundle_scope == "global":
+                cp_filter_scope = "global"
+
+            if cp_filter_scope:
+                target_low = cp_filter_scope.lower()
                 raw_cps = ctx.checkpoints.list_checkpoints(limit=30)
                 recent_cps: list[dict[str, Any]] = []
                 for cp in raw_cps:

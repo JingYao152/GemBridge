@@ -14,8 +14,6 @@ import urllib.request
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .. import config as cfg
-from .. import memory_store
 from ..context import GatewayContext
 from ..file_ops import (
     _checkpoint_path_validator,

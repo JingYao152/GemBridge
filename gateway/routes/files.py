@@ -93,7 +93,8 @@ def _read_symbol_slice_sync(
     sym_end = min(total, max(sym_start, int(sym["end_line"])))
     s_ln = sym_start if req_start is None else min(sym_end, max(sym_start, int(req_start)))
     cap_end = min(sym_end, s_ln + max(1, max_span) - 1)
-    e_ln = cap_end if req_end is None else max(s_ln, min(cap_end, int(req_end)))
+    # Ignore req_end if it falls before s_ln (e.g. MCP clients materializing start_line=1, end_line=350 on a symbol at line 400).
+    e_ln = cap_end if (req_end is None or int(req_end) < s_ln) else max(s_ln, min(cap_end, int(req_end)))
     selected = all_lines[s_ln - 1 : e_ln]
     return True, 200, total, s_ln, selected, {"end_line": e_ln, "sym_end": sym_end, "symbol": sym, "full_file_chars": len(text)}
 
@@ -136,7 +137,7 @@ async def handle_files_list(ctx: GatewayContext, request: Request) -> JSONRespon
         if truncated or timed_out:
             resp_body["read_warning"] = (
                 f"Directory listing {'timed out' if timed_out else 'truncated'} at {len(entries)} entries; "
-                "narrow path or increase depth if needed."
+                "narrow path or reduce depth."
             )
         return JSONResponse(resp_body)
     except PermissionError as e:

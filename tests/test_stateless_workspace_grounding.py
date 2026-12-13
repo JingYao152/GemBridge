@@ -920,6 +920,45 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
                     self.assertEqual(sc4["count"], 6)
                     self.assertFalse(sc4["include_content"])
 
+                    # 4b. REST /v1/memory: omitted auto-inlines, explicit include_content=false stays summary,
+                    # explicit include_content=true inlines, and since_seq>0 with has_more=True suppresses auto-inline.
+                    st_r1, r1 = await _asgi_req(app, "GET", "/v1/memory", token=tok, query="scope=project:ws")
+                    self.assertEqual(st_r1, 200, r1)
+                    self.assertTrue(r1["include_content"])
+                    self.assertTrue(r1["auto_inlined_content"])
+                    self.assertTrue(all("content" in it for it in r1["items"]))
+
+                    st_r2, r2 = await _asgi_req(
+                        app, "GET", "/v1/memory", token=tok, query="scope=project:ws&include_content=false"
+                    )
+                    self.assertEqual(st_r2, 200, r2)
+                    self.assertFalse(r2["include_content"])
+                    self.assertNotIn("auto_inlined_content", r2)
+                    self.assertTrue(all("content" not in it for it in r2["items"]))
+
+                    st_r3, r3 = await _asgi_req(
+                        app, "GET", "/v1/memory", token=tok, query="scope=project:ws&include_content=true"
+                    )
+                    self.assertEqual(st_r3, 200, r3)
+                    self.assertTrue(r3["include_content"])
+                    self.assertNotIn("auto_inlined_content", r3)
+                    self.assertTrue(all("content" in it for it in r3["items"]))
+
+                    first_seq = min(int(it["seq"]) for it in r1["items"])
+                    st_r4, r4 = await _asgi_req(
+                        app,
+                        "GET",
+                        "/v1/memory",
+                        token=tok,
+                        query=f"scope=project:ws&since_seq={first_seq}&limit=1",
+                    )
+                    self.assertEqual(st_r4, 200, r4)
+                    self.assertTrue(r4["has_more"])
+                    self.assertEqual(r4["count"], 1)
+                    self.assertFalse(r4["include_content"])
+                    self.assertNotIn("auto_inlined_content", r4)
+                    self.assertTrue(all("content" not in it for it in r4["items"]))
+
                     # 5. Defense-in-depth read redaction across search, spec digest, and markdown export
                     conn = sqlite3.connect(str(ctx.memory.db_path))
                     try:
@@ -960,6 +999,16 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
         self.assertLessEqual(chars_full - 19970, 150)
         self.assertLessEqual(chars_lite - 13864, 150)
 
+        # files_read & files_read_batch omit JSON Schema defaults on start_line/end_line so MCP clients
+        # do not materialize stale 1..350 / 1..200 ranges onto symbol reads or start_line=351 continuations.
+        fr_def = next(t for t in schemas.MCP_TOOL_DEFINITIONS if t["name"] == "files_read")
+        self.assertNotIn("default", fr_def["inputSchema"]["properties"]["start_line"])
+        self.assertNotIn("default", fr_def["inputSchema"]["properties"]["end_line"])
+        frb_def = next(t for t in schemas.MCP_TOOL_DEFINITIONS if t["name"] == "files_read_batch")
+        frb_item_props = frb_def["inputSchema"]["properties"]["items"]["items"]["properties"]
+        self.assertNotIn("default", frb_item_props["start_line"])
+        self.assertNotIn("default", frb_item_props["end_line"])
+
         fake_rt = type("FakeRT", (), {"mcp_hub": None})()
         rich_state = {
             "workspace_root": Path("/Users/dev/VeryLongBroadWorkspaceDirectory"),
@@ -998,6 +1047,343 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
         cfg_src = (repo_root / "gateway" / "config.py").read_text(encoding="utf-8")
         self.assertNotIn("TASK_GATEWAY_AUTO_GROUNDING", cfg_src)
         self.assertNotIn("TASK_GATEWAY_READ_BEFORE_WRITE", cfg_src)
+
+    def test_08_rg_sensitive_context_trunc_marker_modes_batch_budget_and_symbol_defaults(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gb_pr41_files_") as td:
+            root = Path(td).resolve()
+            ws = root / "ws"
+            home = root / "home"
+            ws.mkdir()
+            home.mkdir()
+
+            # Sensitive file with hyphen-digit-hyphen name + sibling non-sensitive prefix file `foo`
+            (ws / "foo").write_text("harmless sibling file\n", encoding="utf-8")
+            (ws / "foo-1-secret.log").write_text(
+                "DB_USER=admin\nDB_PASS=SUPER_SECRET_PASSWORD_999\nHOST=127.0.0.1:8080:9000\n",
+                encoding="utf-8",
+            )
+            (ws / "safe.txt").write_text("NORMAL_HIT_999\n", encoding="utf-8")
+
+            # >20-hit file for count / files_with_matches + adjacent hit #20/#21 context test
+            s_dir = ws / "search_fix"
+            s_dir.mkdir()
+            (s_dir / "over25.txt").write_text(
+                "\n".join(f"COUNT_HIT_{i}" for i in range(1, 26)) + "\n",
+                encoding="utf-8",
+            )
+            adj_lines = [f"ADJ_HIT_{i}" for i in range(1, 21)] + [
+                "trail_ctx_21",
+                "trail_ctx_22",
+                "lead_ctx_23",
+                "ADJ_HIT_21",
+                "after_25",
+                "after_26",
+            ]
+            (s_dir / "adj.txt").write_text("\n".join(adj_lines) + "\n", encoding="utf-8")
+
+            # Module with symbol past line 350 (lines 400..420) + giant >800-line symbol
+            late_filler = [f"PAD_{i} = {i}" for i in range(1, 400)]
+            late_fn = (
+                ["def late_fn(v):"]
+                + [f"    step_{i} = v + {i}" for i in range(1, 20)]
+                + ["    return step_19"]
+            )
+            (ws / "late_mod.py").write_text("\n".join([*late_filler, *late_fn]) + "\n", encoding="utf-8")
+            giant_fn = ["def giant_fn():"] + [f"    v_{i} = {i}" for i in range(1, 825)] + ["    return 0"]
+            (ws / "giant.py").write_text("\n".join(giant_fn) + "\n", encoding="utf-8")
+
+            # 5 x 600-line files for batch line budget exhaustion (>2,000 lines)
+            b_dir = ws / "budget5"
+            b_dir.mkdir()
+            for idx in range(5):
+                (b_dir / f"b{idx}.py").write_text(
+                    "\n".join(f"row_{j} = {j}" for j in range(1, 601)) + "\n",
+                    encoding="utf-8",
+                )
+
+            tok = "tok_" + secrets.token_hex(24)
+            app = task_gateway.create_app(
+                home_dir=home,
+                env_overrides={
+                    "TASK_GATEWAY_TOKEN": tok,
+                    "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                },
+            )
+            ctx = app.state.ctx
+            try:
+                # 1. Direct _parse_rg_content_line regression: sensitive file NEVER leaks at context_lines=0 or 1
+                for ctx_n in (0, 1):
+                    self.assertIsNone(
+                        file_ops._parse_rg_content_line(
+                            ctx,
+                            "foo-1-secret.log:2:DB_PASS=SUPER_SECRET_PASSWORD_999",
+                            ws,
+                            "",
+                            context_lines=ctx_n,
+                        )
+                    )
+                    self.assertIsNone(
+                        file_ops._parse_rg_content_line(
+                            ctx,
+                            "foo-1-secret.log-1-DB_USER=admin",
+                            ws,
+                            "",
+                            context_lines=ctx_n,
+                        )
+                    )
+                    self.assertIsNone(
+                        file_ops._parse_rg_content_line(
+                            ctx,
+                            "foo-1-secret.log-3-HOST=127.0.0.1:8080:9000",
+                            ws,
+                            "",
+                            context_lines=ctx_n,
+                        )
+                    )
+                # Vanished match-like line cannot spoof a context line via `-<digits>-` inside match text
+                self.assertIsNone(
+                    file_ops._parse_rg_content_line(
+                        ctx,
+                        "token:1:VALUE=abc-123-xyz",
+                        ws,
+                        "",
+                        context_lines=1,
+                    )
+                )
+
+                async def _run() -> None:
+                    # 2. Live rg verification (if rg is installed on PATH): sensitive file returns 0 hits at C=0 & C=1,
+                    #    and count / files_with_matches on >20-hit file are NOT clipped by --max-count 21.
+                    if file_ops._find_rg_exec(ctx):
+                        for ctx_n in (0, 1):
+                            st_sec, sec_res = await _asgi_req(
+                                app,
+                                "POST",
+                                "/v1/files/search",
+                                token=tok,
+                                payload={"pattern": "SUPER_SECRET_PASSWORD_999", "path": ".", "context_lines": ctx_n},
+                            )
+                            self.assertEqual(st_sec, 200, sec_res)
+                            self.assertEqual(sec_res["engine"], "rg")
+                            self.assertEqual(sec_res["count"], 0)
+                            self.assertEqual(sec_res["matches"], [])
+
+                        st_ok, ok_res = await _asgi_req(
+                            app,
+                            "POST",
+                            "/v1/files/search",
+                            token=tok,
+                            payload={"pattern": "NORMAL_HIT_999", "path": ".", "context_lines": 1},
+                        )
+                        self.assertEqual(st_ok, 200, ok_res)
+                        self.assertEqual(ok_res["engine"], "rg")
+                        self.assertEqual(ok_res["matches"], ["safe.txt:1:NORMAL_HIT_999"])
+
+                        st_cnt, cnt_res = await _asgi_req(
+                            app,
+                            "POST",
+                            "/v1/files/search",
+                            token=tok,
+                            payload={"pattern": "COUNT_HIT_", "path": "search_fix", "output_mode": "count"},
+                        )
+                        self.assertEqual(st_cnt, 200, cnt_res)
+                        self.assertEqual(cnt_res["engine"], "rg")
+                        self.assertEqual(cnt_res["matches"], ["search_fix/over25.txt:25"])
+                        self.assertFalse(cnt_res["truncated"])
+                        self.assertNotIn("read_warning", cnt_res)
+
+                        st_fwm, fwm_res = await _asgi_req(
+                            app,
+                            "POST",
+                            "/v1/files/search",
+                            token=tok,
+                            payload={"pattern": "COUNT_HIT_", "path": "search_fix", "output_mode": "files_with_matches"},
+                        )
+                        self.assertEqual(st_fwm, 200, fwm_res)
+                        self.assertEqual(fwm_res["engine"], "rg")
+                        self.assertEqual(fwm_res["matches"], ["search_fix/over25.txt"])
+                        self.assertFalse(fwm_res["truncated"])
+                        self.assertNotIn("read_warning", fwm_res)
+
+                        # Live rg -C 2 with adjacent hit #20 (line 20) & hit #21 (line 24) and NO "--" separator
+                        st_adj, adj_res = await _asgi_req(
+                            app,
+                            "POST",
+                            "/v1/files/search",
+                            token=tok,
+                            payload={"pattern": "ADJ_HIT_", "path": "search_fix", "context_lines": 2, "max_results": 200},
+                        )
+                        self.assertEqual(st_adj, 200, adj_res)
+                        self.assertEqual(adj_res["engine"], "rg")
+                        self.assertTrue(adj_res["truncated"])
+                        self.assertIn("search_fix/adj.txt:20:ADJ_HIT_20", adj_res["matches"])
+                        self.assertIn("search_fix/adj.txt-21-trail_ctx_21", adj_res["matches"])
+                        self.assertIn("search_fix/adj.txt-22-trail_ctx_22", adj_res["matches"])
+                        self.assertFalse(any("lead_ctx_23" in m for m in adj_res["matches"]))
+                        self.assertFalse(any("ADJ_HIT_21" in m for m in adj_res["matches"]))
+                        self.assertFalse(any("after_25" in m for m in adj_res["matches"]))
+
+                    # 3. rg middle trunc_marker torn-line safety on BOTH TimeoutExpired AND normal rc=0 exit
+                    trunc_marker = b"\n... [output buffer truncated] ...\n"
+                    half_secret = ("gh" + "p_" + ("Q" * 16)).encode("ascii")
+                    mid_trunc_payload = (
+                        b"safe.txt:1:NORMAL_HIT_999\n"
+                        b"safe.txt:2:" + half_secret + trunc_marker + b"safe.txt:99:TAIL_AFTER_MARKER\n"
+                    )
+                    with patch.object(file_ops, "_find_rg_exec", return_value="rg"), patch.object(
+                        file_ops,
+                        "_run_sync_proc",
+                        side_effect=subprocess.TimeoutExpired(["rg"], 20, output=mid_trunc_payload),
+                    ):
+                        to_mid = await file_ops._execute_single_search(ctx, pattern="NORMAL_HIT", path_raw=".")
+                    self.assertTrue(to_mid["timed_out"])
+                    self.assertTrue(to_mid["truncated"])
+                    self.assertIn("read_warning", to_mid)
+                    self.assertEqual(to_mid["matches"], ["safe.txt:1:NORMAL_HIT_999"])
+                    self.assertNotIn(half_secret.decode("ascii"), json.dumps(to_mid))
+                    self.assertNotIn("TAIL_AFTER_MARKER", json.dumps(to_mid))
+
+                    with patch.object(file_ops, "_find_rg_exec", return_value="rg"), patch.object(
+                        file_ops,
+                        "_run_sync_proc",
+                        return_value=(0, mid_trunc_payload, b""),
+                    ):
+                        ok_mid = await file_ops._execute_single_search(ctx, pattern="NORMAL_HIT", path_raw=".")
+                    self.assertFalse(bool(ok_mid.get("timed_out")))
+                    self.assertTrue(ok_mid["truncated"])
+                    self.assertIn("read_warning", ok_mid)
+                    self.assertEqual(ok_mid["matches"], ["safe.txt:1:NORMAL_HIT_999"])
+                    self.assertNotIn(half_secret.decode("ascii"), json.dumps(ok_mid))
+                    self.assertNotIn("TAIL_AFTER_MARKER", json.dumps(ok_mid))
+
+                    # 4. _python_search_files timed_out=True path
+                    orig_pref = ctx.search_engine_pref
+                    ctx.search_engine_pref = "python"
+                    try:
+                        with patch.object(file_ops, "MAX_PY_SEARCH_TIMEOUT_S", -1.0):
+                            py_to = await file_ops._execute_single_search(ctx, pattern="NORMAL_HIT", path_raw=".")
+                        self.assertEqual(py_to["engine"], "python")
+                        self.assertTrue(py_to["timed_out"])
+                        self.assertTrue(py_to["truncated"])
+                        self.assertIn("timed out", py_to["read_warning"])
+                    finally:
+                        ctx.search_engine_pref = orig_pref
+
+                    # 5. Materialized default start_line=1, end_line=350/200 on symbol past line 350
+                    st_ls, rpc_ls = await _mcp_call(
+                        app,
+                        tok,
+                        "files_read",
+                        {"path": "late_mod.py", "symbol": "late_fn", "start_line": 1, "end_line": 350},
+                    )
+                    self.assertEqual(st_ls, 200, rpc_ls)
+                    sc_ls = rpc_ls["result"]["structuredContent"]
+                    self.assertEqual(sc_ls["start_line"], 400)
+                    self.assertEqual(sc_ls["end_line"], 420)
+                    self.assertFalse(sc_ls["has_more"])
+                    self.assertNotIn("symbol_truncated", sc_ls)
+                    self.assertNotIn("read_warning", sc_ls)
+                    self.assertIn("return step_19", sc_ls["content"])
+
+                    st_lb, rpc_lb = await _mcp_call(
+                        app,
+                        tok,
+                        "files_read_batch",
+                        {"items": [{"path": "late_mod.py", "symbol": "late_fn", "start_line": 1, "end_line": 200}]},
+                    )
+                    self.assertEqual(st_lb, 200, rpc_lb)
+                    sc_lb = rpc_lb["result"]["structuredContent"]
+                    self.assertNotIn("read_warning", sc_lb)
+                    it_lb = sc_lb["results"][0]
+                    self.assertTrue(it_lb["ok"])
+                    self.assertEqual(it_lb["start_line"], 400)
+                    self.assertEqual(it_lb["end_line"], 420)
+                    self.assertFalse(it_lb["has_more"])
+                    self.assertIn("return step_19", it_lb["content"])
+
+                    # Non-symbol continuation files_read(start_line=351) without end_line reads remaining / +349 lines
+                    st_ns, rpc_ns = await _mcp_call(
+                        app, tok, "files_read", {"path": "late_mod.py", "start_line": 351}
+                    )
+                    self.assertEqual(st_ns, 200, rpc_ns)
+                    sc_ns = rpc_ns["result"]["structuredContent"]
+                    self.assertEqual(sc_ns["start_line"], 351)
+                    self.assertEqual(sc_ns["end_line"], 420)
+                    self.assertFalse(sc_ns["has_more"])
+                    self.assertNotIn("read_warning", sc_ns)
+
+                    st_ns2, rpc_ns2 = await _mcp_call(
+                        app, tok, "files_read", {"path": "giant.py", "start_line": 351}
+                    )
+                    self.assertEqual(st_ns2, 200, rpc_ns2)
+                    sc_ns2 = rpc_ns2["result"]["structuredContent"]
+                    self.assertEqual(sc_ns2["start_line"], 351)
+                    self.assertEqual(sc_ns2["end_line"], 700)
+                    self.assertTrue(sc_ns2["has_more"])
+                    self.assertEqual(sc_ns2["next_start_line"], 701)
+
+                    # 6. files_read_batch budget_exhausted=True and symbol continuation
+                    st_be, be = await _asgi_req(
+                        app,
+                        "POST",
+                        "/v1/files/read_batch",
+                        token=tok,
+                        payload={
+                            "items": [
+                                {"path": f"budget5/b{i}.py", "start_line": 1, "end_line": 600} for i in range(5)
+                            ]
+                        },
+                    )
+                    self.assertEqual(st_be, 200, be)
+                    self.assertEqual(be["succeeded"], 4)
+                    self.assertEqual(be["results"][3]["end_line"], 200)
+                    self.assertTrue(be["results"][3]["has_more"])
+                    self.assertFalse(be["results"][4]["ok"])
+                    self.assertIn("exhausted", be["results"][4]["error"])
+                    self.assertIn("read_warning", be)
+
+                    st_bs1, bs1 = await _asgi_req(
+                        app,
+                        "POST",
+                        "/v1/files/read_batch",
+                        token=tok,
+                        payload={"items": [{"path": "giant.py", "symbol": "giant_fn"}]},
+                    )
+                    self.assertEqual(st_bs1, 200, bs1)
+                    self.assertIn("read_warning", bs1)
+                    it_bs1 = bs1["results"][0]
+                    self.assertTrue(it_bs1["has_more"])
+                    self.assertTrue(it_bs1["symbol_truncated"])
+                    self.assertEqual(it_bs1["next_start_line"], 801)
+
+                    st_bs2, bs2 = await _asgi_req(
+                        app,
+                        "POST",
+                        "/v1/files/read_batch",
+                        token=tok,
+                        payload={"items": [{"path": "giant.py", "symbol": "giant_fn", "start_line": 801}]},
+                    )
+                    self.assertEqual(st_bs2, 200, bs2)
+                    self.assertNotIn("read_warning", bs2)
+                    it_bs2 = bs2["results"][0]
+                    self.assertEqual(it_bs2["start_line"], 801)
+                    self.assertFalse(it_bs2["has_more"])
+                    self.assertNotIn("symbol_truncated", it_bs2)
+                    self.assertIn("return 0", it_bs2["content"])
+
+                    # 7. handle_files_list read_warning wording says "narrow path or reduce depth."
+                    with patch(
+                        "gateway.routes.files.list_workspace_tree_bfs",
+                        return_value=([{"path": "safe.txt", "type": "file"}], True, False),
+                    ):
+                        st_flw, flw = await _asgi_req(app, "GET", "/v1/files/list", token=tok, query="path=.")
+                    self.assertEqual(st_flw, 200, flw)
+                    self.assertIn("narrow path or reduce depth.", flw["read_warning"])
+                    self.assertNotIn("increase depth", flw["read_warning"])
+
+                asyncio.run(_run())
+            finally:
+                _close_ctx(app)
 
 
 if __name__ == "__main__":

@@ -150,9 +150,12 @@ def _parse_rg_content_line(
     def _is_real_file(raw_cand: str) -> bool:
         if file_exists_cache is not None and raw_cand in file_exists_cache:
             return file_exists_cache[raw_cand]
-        p_obj = Path(raw_cand)
-        full_p = p_obj if p_obj.is_absolute() else (base_root / p_obj)
-        ok_f = full_p.is_file()
+        try:
+            p_obj = Path(raw_cand)
+            full_p = p_obj if p_obj.is_absolute() else (base_root / p_obj)
+            ok_f = full_p.is_file()
+        except (OSError, ValueError):
+            ok_f = False
         if file_exists_cache is not None:
             file_exists_cache[raw_cand] = ok_f
         return ok_f
@@ -164,21 +167,24 @@ def _parse_rg_content_line(
             disp = _resolve_and_format_rg_path(ctx, raw_cand, base_root, root_prefix, path_cache)
             if disp:
                 return ("match", disp, int(m.group(2)), f"{disp}:{m.group(2)}:{ctx.redact(m.group(3))}")
-            if context_lines <= 0:
-                return None
+            # Real file (or non-context line) was rejected by sensitivity/jail filter: never fall through!
+            return None
 
     if context_lines > 0:
-        # Context lines use `<path>-<lineno>-<text>`. Scan candidates to support hyphens in filenames/dirs.
-        for cm in re.finditer(r"-(\d+)-", line):
+        # Context lines use `<path>-<lineno>-<text>`. Scan longest candidate first so a shorter
+        # sibling file (e.g. `foo`) never shadows a longer sensitive/hyphenated path (`foo-1-secret.log`).
+        for cm in reversed(list(re.finditer(r"-(\d+)-", line))):
             cand_p = line[: cm.start()]
             if not cand_p:
                 continue
-            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix, path_cache)
-            if disp and _is_real_file(cand_p):
+            if _is_real_file(cand_p):
+                disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix, path_cache)
+                if not disp:
+                    return None
                 return ("context", disp, int(cm.group(1)), f"{disp}-{cm.group(1)}-{ctx.redact(line[cm.end():])}")
-        # Fallback if file vanished mid-scan (only when prefix has no whitespace/quotes spoofing a code line)
+        # Fallback if file vanished mid-scan (only when prefix has no whitespace/quotes/match-colon spoofing a code line)
         cm_first = re.match(r"^([^\s\"']+?)-(\d+)-(.*)$", line)
-        if cm_first:
+        if cm_first and not re.search(r":\d+:", cm_first.group(1)):
             disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix, path_cache)
             if disp:
                 return ("context", disp, int(cm_first.group(2)), f"{disp}-{cm_first.group(2)}-{ctx.redact(cm_first.group(3))}")
@@ -536,6 +542,8 @@ async def _execute_single_search(
 
         try:
             rg_timed_out = False
+            rg_buf_truncated = False
+            trunc_marker = b"\n... [output buffer truncated] ...\n"
             try:
                 async with ctx.get_sync_semaphore():
                     rg_rc, out_b, err_b = await asyncio.to_thread(
@@ -551,11 +559,17 @@ async def _execute_single_search(
                 rg_rc = 0
                 err_b = b""
                 raw_partial = bytes(exc.output) if isinstance(exc.output, (bytes, bytearray)) else b""
-                trunc_marker = b"\n... [output buffer truncated] ...\n"
-                if raw_partial.endswith(trunc_marker):
-                    raw_partial = raw_partial[: -len(trunc_marker)]
+                if trunc_marker in raw_partial:
+                    rg_buf_truncated = True
+                    raw_partial = raw_partial.split(trunc_marker, 1)[0]
                 last_nl = raw_partial.rfind(b"\n")
                 out_b = raw_partial[:last_nl] if last_nl >= 0 else b""
+            else:
+                if trunc_marker in out_b:
+                    rg_buf_truncated = True
+                    head_b = out_b.split(trunc_marker, 1)[0]
+                    last_nl = head_b.rfind(b"\n")
+                    out_b = head_b[:last_nl] if last_nl >= 0 else b""
 
             if rg_rc == 2 and not rg_timed_out:
                 err_msg = ctx.redact(_decode_bytes(err_b).strip())[:300]
@@ -631,7 +645,7 @@ async def _execute_single_search(
                         if mode != "count" and len(allowed_lines) > cap:
                             break
             timed_out = rg_timed_out
-            truncated = (len(allowed_lines) > cap) or per_file_truncated or rg_timed_out
+            truncated = (len(allowed_lines) > cap) or per_file_truncated or rg_timed_out or rg_buf_truncated
             filtered = allowed_lines[:cap]
             while filtered and filtered[-1] == "--":
                 filtered.pop()
@@ -783,7 +797,8 @@ def list_workspace_tree_bfs(
             entries.append({"path": disp, "type": "dir" if is_dir else "file"})
             if not is_dir and entry_docs_out is not None and name_low in ENTRY_DOC_ORDER:
                 try:
-                    if os.stat(child, follow_symlinks=False).st_nlink <= 1:
+                    st_doc = os.stat(child, follow_symlinks=False)
+                    if stat.S_ISREG(st_doc.st_mode) and st_doc.st_nlink <= 1:
                         entry_doc_hits.append((d, ENTRY_DOC_ORDER[name_low], disp))
                 except OSError:
                     pass
