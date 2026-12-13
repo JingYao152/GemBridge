@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import stat
 from typing import TYPE_CHECKING, Any
 
 from . import config as cfg
@@ -332,29 +333,43 @@ def derive_project_scope_for_paths(
     return res.scope
 
 
-def _count_file_lines_streaming(path: Path, max_bytes: int = MAX_ENTRY_DOC_LINE_COUNT_BYTES) -> tuple[bool, int | None]:
-    """Verify non-binary head and count lines up to `max_bytes` without decoding prose."""
-    total_read = 0
-    newlines = 0
-    last_byte = b""
-    checked_head = False
-    with open(path, "rb") as fh:
+def _inspect_entry_doc_file(path: Path, max_bytes: int = MAX_ENTRY_DOC_LINE_COUNT_BYTES) -> dict[str, int] | None:
+    """Safely open an entry doc with O_NOFOLLOW/fstat hardlink checks, sniff binary head, and count lines."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        fst = os.fstat(fh.fileno())
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+            return None
+        if fst.st_size > max_bytes:
+            if b"\x00" in fh.read(4096):
+                return None
+            return {"bytes": int(fst.st_size)}
+        total_read = 0
+        newlines = 0
+        last_byte = b""
+        checked_head = False
         while True:
             chunk = fh.read(65536)
             if not chunk:
                 break
             if not checked_head:
                 if b"\x00" in chunk[:4096]:
-                    return False, None
+                    return None
                 checked_head = True
             total_read += len(chunk)
             if total_read > max_bytes:
-                return True, None
+                return {"bytes": int(max(fst.st_size, total_read))}
             newlines += chunk.count(b"\n")
             last_byte = chunk[-1:]
-    if total_read == 0:
-        return True, 0
-    return True, newlines + (0 if last_byte == b"\n" else 1)
+        if total_read == 0:
+            return {"lines": 0}
+        return {"lines": int(newlines + (0 if last_byte == b"\n" else 1))}
 
 
 def collect_entry_docs_metadata(
@@ -370,7 +385,7 @@ def collect_entry_docs_metadata(
     jail = base_root.resolve(strict=False)
     if not target.is_relative_to(jail) or _has_link_between(jail, target):
         return []
-    matched: list[tuple[int, str, Path, os.stat_result]] = []
+    matched: list[tuple[int, str, Path]] = []
     try:
         with os.scandir(target) as it:
             for ent in it:
@@ -380,10 +395,13 @@ def collect_entry_docs_metadata(
                 try:
                     if ent.is_symlink() or not ent.is_file(follow_symlinks=False):
                         continue
-                    st = ent.stat(follow_symlinks=False)
+                    # On Windows, DirEntry.stat() populates from WIN32_FIND_DATA where
+                    # st_nlink is always 0. Query os.stat(..., follow_symlinks=False) so
+                    # Windows calls GetFileInformationByHandle for real NTFS link counts.
+                    st = os.stat(ent.path, follow_symlinks=False)
                 except OSError:
                     continue
-                if st.st_nlink > 1:
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
                     continue
                 cp = Path(ent.path)
                 if _is_link_or_junction(cp):
@@ -395,27 +413,17 @@ def collect_entry_docs_metadata(
                 if _is_sensitive_path(ctx, cp, rel_posix, base_root=jail):
                     continue
                 disp = f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
-                matched.append((order, disp, cp, st))
+                matched.append((order, disp, cp))
     except OSError:
         return []
 
     matched.sort(key=lambda item: (item[0], item[1].lower()))
     docs: list[dict[str, Any]] = []
-    for _ord, disp, cp, st in matched:
+    for _ord, disp, cp in matched:
         try:
-            if st.st_size > MAX_ENTRY_DOC_LINE_COUNT_BYTES:
-                with open(cp, "rb") as fh:
-                    if b"\x00" in fh.read(4096):
-                        continue
-                docs.append({"path": disp, "bytes": int(st.st_size)})
-                continue
-            is_text, line_cnt = _count_file_lines_streaming(cp)
-            if not is_text:
-                continue
-            if line_cnt is None:
-                docs.append({"path": disp, "bytes": int(st.st_size)})
-            else:
-                docs.append({"path": disp, "lines": int(line_cnt)})
+            meta = _inspect_entry_doc_file(cp)
+            if meta is not None:
+                docs.append({"path": disp, **meta})
         except OSError:
             continue
     return docs

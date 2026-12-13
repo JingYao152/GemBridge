@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -336,6 +337,55 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
                     )
                     raw_dump = json.dumps(sc["entry_docs"])
                     self.assertNotIn("IGNORE PREVIOUS INSTRUCTIONS", raw_dump)
+
+                    # Regression lock for Windows WIN32_FIND_DATA where DirEntry.stat().st_nlink is always 0:
+                    # collect_entry_docs_metadata must use os.stat/os.fstat rather than DirEntry.stat() for st_nlink.
+                    real_scandir = os.scandir
+
+                    class _WinDirEntryProxy:
+                        def __init__(self, inner: os.DirEntry[str]) -> None:
+                            self._inner = inner
+
+                        def __getattr__(self, item: str) -> Any:
+                            return getattr(self._inner, item)
+
+                        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                            s = self._inner.stat(follow_symlinks=follow_symlinks)
+                            return os.stat_result(
+                                (
+                                    s.st_mode,
+                                    s.st_ino,
+                                    s.st_dev,
+                                    0,
+                                    s.st_uid,
+                                    s.st_gid,
+                                    s.st_size,
+                                    int(s.st_atime),
+                                    int(s.st_mtime),
+                                    int(s.st_ctime),
+                                )
+                            )
+
+                    class _WinScandirCM:
+                        def __init__(self, path: Any) -> None:
+                            self._cm = real_scandir(path)
+
+                        def __enter__(self) -> Any:
+                            it = self._cm.__enter__()
+                            return (_WinDirEntryProxy(e) for e in it)
+
+                        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                            return self._cm.__exit__(exc_type, exc, tb)
+
+                    with patch("gateway.project_identity.os.scandir", side_effect=_WinScandirCM):
+                        win_sim_docs = project_identity.collect_entry_docs_metadata(ctx, repo_a, ws)
+                    self.assertEqual(
+                        win_sim_docs,
+                        [
+                            {"path": "repo-a/AGENTS.md", "lines": 3},
+                            {"path": "repo-a/README.md", "lines": 2},
+                        ],
+                    )
 
                     # Memory & collab scoped strictly to project:repo-a (zero repo-b bleed)
                     pinned_titles = [r["title"] for r in sc["memory"]["pinned_rules"]]
