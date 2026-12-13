@@ -16,6 +16,7 @@ from starlette.requests import Request
 from .. import __version__ as _PKG_VERSION
 from .. import office_ops
 from ..oauth_server import PROFILE_RANK, compute_effective_profile
+from ..brand import build_mcp_server_icons
 from .instructions import build_initialize_instructions
 from .schemas import (
     TOOL_REGISTRY,
@@ -1022,7 +1023,13 @@ async def handle_jsonrpc_message(
         result = {
             "protocolVersion": neg_ver,
             "capabilities": {"tools": {"listChanged": True}},
-            "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
+            "serverInfo": {
+                "name": MCP_SERVER_NAME,
+                "version": MCP_SERVER_VERSION,
+                "icons": build_mcp_server_icons(
+                    str(st.get("public_url") or getattr(rt, "public_url_configured", "") or "")
+                ),
+            },
             "instructions": build_initialize_instructions(
                 rt, st, effective_profile=eff_profile, endpoint_path=ep_path
             ),

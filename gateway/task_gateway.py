@@ -43,6 +43,9 @@ if __package__ in (None, ""):
     __package__ = "gateway"
 
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.routing import Route
+from starlette.responses import Response
 from starlette.middleware import Middleware
 
 from . import config as cfg
@@ -131,6 +134,7 @@ from .file_ops import (
     _stream_read_file_slice,
     _win_pid_to_image_map,
 )
+from .brand import FAVICON_ICO_BYTES, FAVICON_SVG
 from .rest_routes import build_rest_routes
 from .security import (
     ALWAYS_WRITE_PROTECTED_ROOT_FILES,
@@ -256,7 +260,32 @@ def create_app(
                     pass
             ctx.flush_and_close_log_handles()
 
-    routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list]
+    async def _handle_favicon_ico(_request: Request) -> Response:
+        return Response(
+            content=FAVICON_ICO_BYTES,
+            media_type="image/x-icon",
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    async def _handle_favicon_svg(_request: Request) -> Response:
+        return Response(
+            content=FAVICON_SVG,
+            media_type="image/svg+xml; charset=utf-8",
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    brand_routes_list = [
+        Route("/favicon.ico", _handle_favicon_ico, methods=["GET", "HEAD"]),
+        Route("/favicon.svg", _handle_favicon_svg, methods=["GET", "HEAD"]),
+    ]
+
+    routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list, *brand_routes_list]
     starlette_app = Starlette(
         debug=False,
         routes=routes,
